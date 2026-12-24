@@ -1,0 +1,12 @@
+# Add to quoya-cc1101.yaml temporarily to sniff your remote.
+# Wire CC1101 GDO2 to an ESP32 input (GPIO4 here). Press each remote button a
+# few times, copy the "Received Pronto" log lines into a text file, then run:
+#   python3 tools/quoya_decode.py captures.log
+remote_receiver:
+  id: rx
+  pin: GPIO4            # CC1101 GDO2
+  dump: pronto
+  tolerance: 35%
+  filter: 100us
+  idle: 8ms
+  buffer_size: 4kb

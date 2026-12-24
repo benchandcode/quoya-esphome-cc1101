@@ -1,0 +1,343 @@
+# =============================================================================
+# master-bed-rf: one ESP32 + CC1101 controlling Quoya 433 MHz drapes and
+# three Somfy RTS blinds from Home Assistant.
+#
+#   Quoya drapes : 433.92 MHz ASK/OOK, rolling code (see PROTOCOL.md)
+#   Somfy RTS    : 433.42 MHz ASK/OOK, 56-bit rolling-code frames
+#
+# Sanitized community copy. Replace every placeholder (remote ID bytes,
+# Somfy virtual remote addresses) with values for your own setup.
+# =============================================================================
+esphome:
+  name: master-bed-rf
+  friendly_name: Master Bed RF
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: DEBUG
+api:
+  encryption:
+    key: !secret api_encryption_key
+ota:
+  - platform: esphome
+    password: !secret ota_password
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap: {}
+captive_portal:
+
+spi:
+  clk_pin: GPIO18
+  mosi_pin: GPIO23
+  miso_pin: GPIO19
+
+cc1101:
+  id: radio
+  cs_pin: GPIO5
+  frequency: 433.92MHz        # idle/listen on Quoya band
+  modulation_type: ASK/OOK
+  output_power: 10
+
+remote_receiver:
+  id: rx
+  pin: GPIO4                  # GDO2
+  dump: pronto                # capture Quoya presses -> logs, decode with tools/quoya_decode.py
+  tolerance: 35%
+  filter: 100us
+  idle: 8ms
+  buffer_size: 4kb
+
+remote_transmitter:
+  id: tx
+  pin: GPIO13                 # GDO0
+  carrier_duty_percent: 100%
+  on_transmit:
+    then:
+      - cc1101.begin_tx
+  on_complete:
+    then:
+      - cc1101.set_frequency: 433.92MHz
+      - cc1101.begin_rx
+
+globals:
+  - id: somfy_rolling_code
+    type: uint16_t
+    restore_value: true
+    initial_value: '1'
+  - id: quoya_clone_ctr          # cloned physical remote: set above the last N your remote sent
+    type: uint8_t
+    restore_value: true
+    initial_value: '0x10'        # placeholder: set above the last N seen
+  - id: somfy_rolling_code_2
+    type: uint16_t
+    restore_value: true
+    initial_value: '1'
+  - id: somfy_rolling_code_3
+    type: uint16_t
+    restore_value: true
+    initial_value: '1'
+
+  - id: quoya_gen                 # last frame stream built by quoya_send
+    type: std::vector<int32_t>
+    restore_value: false
+
+substitutions:
+  # Quoya: the 3 ID bytes of the physical remote you are cloning.
+  # Decode them from captures with tools/quoya_decode.py. PLACEHOLDERS below.
+  quoya_id0: '0xAA'
+  quoya_id1: '0xBB'
+  quoya_id2: '0xCC'
+
+  # Somfy RTS: one 24-bit virtual remote address per blind. Pick any values
+  # and pair each one with its blind using that blind's Prog button.
+  # PLACEHOLDERS below.
+  somfy_address: '0xA1B2C1'    # Blind 1
+  somfy_address_2: '0xA1B2C2'  # Blind 2
+  somfy_address_3: '0xA1B2C3'  # Blind 3
+
+script:
+  - id: somfy_send
+    mode: queued
+    parameters:
+      cmd: int                # 1=My/Stop 2=Up 4=Down 8=Prog
+      blind: int              # 1..3
+    then:
+      - cc1101.set_frequency: 433.42MHz
+      - remote_transmitter.transmit_raw:
+          transmitter_id: tx
+          code: !lambda |-
+            uint16_t *rcp = blind == 3 ? &id(somfy_rolling_code_3)
+                          : blind == 2 ? &id(somfy_rolling_code_2) : &id(somfy_rolling_code);
+            const uint32_t addr = blind == 3 ? ${somfy_address_3}
+                                : blind == 2 ? ${somfy_address_2} : ${somfy_address};
+            uint16_t rc = *rcp;
+            ESP_LOGI("somfy", "TX blind=%d addr=%06X cmd=%d rc=%u", blind, addr, cmd, rc);
+            uint8_t f[7];
+            f[0] = 0xA7;
+            f[1] = (uint8_t)(cmd << 4);
+            f[2] = rc >> 8; f[3] = rc & 0xFF;
+            f[4] = addr >> 16; f[5] = addr >> 8; f[6] = addr & 0xFF;
+            uint8_t ck = 0;
+            for (int i = 0; i < 7; i++) ck ^= f[i] ^ (f[i] >> 4);
+            f[1] |= ck & 0x0F;
+            for (int i = 1; i < 7; i++) f[i] ^= f[i - 1];
+            *rcp = rc + 1;
+            const int S = 640;
+            std::vector<int32_t> raw;
+            auto push = [&](int32_t v) {
+              if (!raw.empty() && ((raw.back() > 0) == (v > 0))) raw.back() += v;
+              else raw.push_back(v);
+            };
+            for (int rep = 0; rep < 4; rep++) {
+              if (rep == 0) { push(9415); push(-89565); }
+              int hw = rep == 0 ? 2 : 7;
+              for (int i = 0; i < hw; i++) { push(4 * S); push(-4 * S); }
+              push(4550); push(-S);
+              for (int i = 0; i < 56; i++) {
+                bool bit = (f[i / 8] >> (7 - (i % 8))) & 1;
+                if (bit) { push(-S); push(S); } else { push(S); push(-S); }
+              }
+              push(-30415);
+            }
+            return raw;
+  - id: somfy_all
+    mode: queued
+    parameters:
+      cmd: int
+    then:
+      - script.execute: { id: somfy_send, cmd: !lambda 'return cmd;', blind: 1 }
+      - script.wait: somfy_send
+      - delay: 300ms
+      - script.execute: { id: somfy_send, cmd: !lambda 'return cmd;', blind: 2 }
+      - script.wait: somfy_send
+      - delay: 300ms
+      - script.execute: { id: somfy_send, cmd: !lambda 'return cmd;', blind: 3 }
+  - id: quoya_send
+    mode: queued
+    parameters:
+      cmd: int
+      n: int                     # -1 = use+advance persisted counter
+      k: int                     # -1 = random mask
+      mhz: float                 # 0 = default 433.92
+    then:
+      - cc1101.set_frequency: !lambda 'return (mhz > 0 ? mhz : 433.92f) * 1e6f;'
+      - lambda: |-
+            // commands are passed with bit 0x100 set (0x197, 0x137, 0x157); only the low byte is sent
+            uint8_t N = n >= 0 ? (uint8_t) n : id(quoya_clone_ctr)++;
+            // k>=0 fixed; -1 random; -2 derived: K = CRC8(poly 0x31, init 0, N) ^ T[cmd]
+            // (fits every captured frame of the one remote analysed; T is per-ID,
+            //  only known for that remote, so yours may differ)
+            auto derivK = [&](uint8_t n8, uint8_t c) -> uint8_t {
+              uint8_t r = n8;
+              for (int i = 0; i < 8; i++) r = (r & 0x80) ? (uint8_t) ((r << 1) ^ 0x31) : (uint8_t) (r << 1);
+              uint8_t T = (c == 0x97) ? 0x2D : (c == 0x37) ? 0x9A : (c == 0x57) ? 0x18 : 0x00;
+              return r ^ T;
+            };
+            uint8_t K = k >= 0 ? (uint8_t) k : (k == -2 ? derivK(N, (uint8_t) cmd) : (uint8_t) (esp_random() & 0xFF));
+            const uint8_t t[6] = {0x00, 0x09, (uint8_t) cmd,
+                                  ${quoya_id0}, ${quoya_id1}, ${quoya_id2}};
+            uint8_t f[8]; uint8_t x = 0;
+            for (int i = 0; i < 6; i++) { f[i] = t[i] ^ K; x ^= f[i]; }
+            f[6] = (N ^ 0x74) ^ x;
+            f[7] = K;
+            ESP_LOGI("quoya", "TX cmd=%02X N=%u K=%02X frame=%02X%02X%02X%02X%02X%02X%02X%02X",
+                     cmd & 0xFF, N, K, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+            const int H = 360;
+            std::vector<int32_t> raw;
+            auto push = [&](int32_t v) {
+              if (!raw.empty() && ((raw.back() > 0) == (v > 0))) raw.back() += v;
+              else raw.push_back(v);
+            };
+            for (int r = 0; r < 3; r++) {
+              int pre = (r == 0) ? 33 : 9;               // as captured: 33 wake-up pulses, 9 on repeats
+              for (int i = 0; i < pre; i++) { push(H); push(-H); }
+              raw.back() = -4950;                        // sync
+              push(H); push(-H);                         // start bit 0
+              for (int i = 0; i < 64; i++) {
+                bool b = (f[i / 8] >> (7 - (i % 8))) & 1;
+                if (b) { push(-H); push(H); } else { push(H); push(-H); }
+              }
+              // capture: frame always ~49.7 ms (sync..next sync); a trailing '0' half merges into the gap
+              // (cap 3313 after bit0 / 2919 after bit1), so push 2950 rather than 3250
+              push(r < 2 ? -2950 : -8000);               // inter-frame gap / end
+            }
+            id(quoya_gen) = raw;
+            ESP_LOGI("quoya", "TX stream %u timings, first %d,%d,%d last %d", (unsigned) raw.size(), raw[0], raw[1], raw[2], raw.back());
+      - remote_transmitter.transmit_raw:
+          transmitter_id: tx
+          carrier_frequency: 0Hz
+          repeat: { times: 2, wait_time: 10ms }
+          code: !lambda 'return id(quoya_gen);'
+
+button:
+  # ---- Somfy RTS: per-blind and all-blinds controls ----
+  - platform: template
+    name: "Somfy Blind 1 Up"
+    on_press: [ { script.execute: { id: somfy_send, cmd: 2, blind: 1 } } ]
+  - platform: template
+    name: "Somfy Blind 1 My"
+    on_press: [ { script.execute: { id: somfy_send, cmd: 1, blind: 1 } } ]
+  - platform: template
+    name: "Somfy Blind 1 Down"
+    on_press: [ { script.execute: { id: somfy_send, cmd: 4, blind: 1 } } ]
+  - platform: template
+    name: "Somfy Blind 1 Prog"
+    entity_category: config
+    on_press: [ { script.execute: { id: somfy_send, cmd: 8, blind: 1 } } ]
+  - platform: template
+    name: "Somfy Blind 2 Up"
+    on_press: [ { script.execute: { id: somfy_send, cmd: 2, blind: 2 } } ]
+  - platform: template
+    name: "Somfy Blind 2 My"
+    on_press: [ { script.execute: { id: somfy_send, cmd: 1, blind: 2 } } ]
+  - platform: template
+    name: "Somfy Blind 2 Down"
+    on_press: [ { script.execute: { id: somfy_send, cmd: 4, blind: 2 } } ]
+  - platform: template
+    name: "Somfy Blind 2 Prog"
+    entity_category: config
+    on_press: [ { script.execute: { id: somfy_send, cmd: 8, blind: 2 } } ]
+  - platform: template
+    name: "Somfy Blind 3 Up"
+    on_press: [ { script.execute: { id: somfy_send, cmd: 2, blind: 3 } } ]
+  - platform: template
+    name: "Somfy Blind 3 My"
+    on_press: [ { script.execute: { id: somfy_send, cmd: 1, blind: 3 } } ]
+  - platform: template
+    name: "Somfy Blind 3 Down"
+    on_press: [ { script.execute: { id: somfy_send, cmd: 4, blind: 3 } } ]
+  - platform: template
+    name: "Somfy Blind 3 Prog"
+    entity_category: config
+    on_press: [ { script.execute: { id: somfy_send, cmd: 8, blind: 3 } } ]
+  - platform: template
+    name: "Somfy All Up"
+    on_press: [ { script.execute: { id: somfy_all, cmd: 2 } } ]
+  - platform: template
+    name: "Somfy All My"
+    on_press: [ { script.execute: { id: somfy_all, cmd: 1 } } ]
+  - platform: template
+    name: "Somfy All Down"
+    on_press: [ { script.execute: { id: somfy_all, cmd: 4 } } ]
+  # ---- Quoya drapes: clone of the physical remote, K derived from N ----
+  - platform: template
+    name: "Quoya Open"
+    icon: mdi:blinds-open
+    on_press: [ { script.execute: { id: quoya_send, cmd: 0x197, n: -1, k: -2, mhz: 0 } } ]
+  - platform: template
+    name: "Quoya Close"
+    icon: mdi:blinds
+    on_press: [ { script.execute: { id: quoya_send, cmd: 0x137, n: -1, k: -2, mhz: 0 } } ]
+  - platform: template
+    name: "Quoya Stop"
+    icon: mdi:stop
+    on_press: [ { script.execute: { id: quoya_send, cmd: 0x157, n: -1, k: -2, mhz: 0 } } ]
+
+sensor:
+  - platform: template
+    name: "Somfy Blind 1 Rolling Code"
+    entity_category: diagnostic
+    lambda: 'return id(somfy_rolling_code);'
+    update_interval: 60s
+  - platform: template
+    name: "Somfy Blind 2 Rolling Code"
+    entity_category: diagnostic
+    lambda: 'return id(somfy_rolling_code_2);'
+    update_interval: 60s
+  - platform: template
+    name: "Somfy Blind 3 Rolling Code"
+    entity_category: diagnostic
+    lambda: 'return id(somfy_rolling_code_3);'
+    update_interval: 60s
+
+number:
+  - platform: template
+    name: "Quoya Counter"
+    entity_category: config
+    min_value: 0
+    max_value: 255
+    step: 1
+    mode: box
+    lambda: 'return id(quoya_clone_ctr);'
+    set_action:
+      - lambda: 'id(quoya_clone_ctr) = (uint8_t) x; ESP_LOGI("quoya", "counter set to %02X", (unsigned) x);'
+
+cover:
+  - platform: template
+    name: "Quoya Drapes"
+    device_class: curtain
+    assumed_state: true
+    optimistic: true
+    has_position: false
+    open_action: [ { script.execute: { id: quoya_send, cmd: 0x197, n: -1, k: -2, mhz: 0 } } ]   # 0x97 open (verified)
+    close_action: [ { script.execute: { id: quoya_send, cmd: 0x137, n: -1, k: -2, mhz: 0 } } ]  # 0x37 close
+    stop_action: [ { script.execute: { id: quoya_send, cmd: 0x157, n: -1, k: -2, mhz: 0 } } ]   # 0x57 stop
+  - platform: template
+    name: "Somfy Blind 1"
+    device_class: blind
+    optimistic: true
+    assumed_state: true
+    open_action: [ { script.execute: { id: somfy_send, cmd: 2, blind: 1 } } ]
+    close_action: [ { script.execute: { id: somfy_send, cmd: 4, blind: 1 } } ]
+    stop_action: [ { script.execute: { id: somfy_send, cmd: 1, blind: 1 } } ]
+  - platform: template
+    name: "Somfy Blind 2"
+    device_class: blind
+    optimistic: true
+    assumed_state: true
+    open_action: [ { script.execute: { id: somfy_send, cmd: 2, blind: 2 } } ]
+    close_action: [ { script.execute: { id: somfy_send, cmd: 4, blind: 2 } } ]
+    stop_action: [ { script.execute: { id: somfy_send, cmd: 1, blind: 2 } } ]
+  - platform: template
+    name: "Somfy Blind 3"
+    device_class: blind
+    optimistic: true
+    assumed_state: true
+    open_action: [ { script.execute: { id: somfy_send, cmd: 2, blind: 3 } } ]
+    close_action: [ { script.execute: { id: somfy_send, cmd: 4, blind: 3 } } ]
+    stop_action: [ { script.execute: { id: somfy_send, cmd: 1, blind: 3 } } ]

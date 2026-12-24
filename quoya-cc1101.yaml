@@ -1,0 +1,180 @@
+# =============================================================================
+# Quoya motorised shade - ESPHome + ESP32 + CC1101 (433.92 MHz OOK)
+#
+# Emulates the shade's original rolling-code remote. See PROTOCOL.md for the
+# frame format and README.md for setup (you MUST set your own remote ID,
+# per-button T constants and starting counter - see tools/).
+# =============================================================================
+
+substitutions:
+  device_name: quoya-shade
+  friendly_name: Quoya Shade
+
+  # --- CC1101 wiring (ESP32 GPIO numbers) ---
+  spi_clk_pin: GPIO18          # CC1101 SCK
+  spi_mosi_pin: GPIO23         # CC1101 MOSI (SI)
+  spi_miso_pin: GPIO19         # CC1101 MISO (SO)
+  cc1101_cs_pin: GPIO5         # CC1101 CSN
+  cc1101_gdo0_pin: GPIO13      # CC1101 GDO0 -> TX data in
+
+  # --- Your remote (decode with tools/quoya_decode.py) ---
+  # PLACEHOLDER values - replace with the 3 ID bytes your own remote sends.
+  remote_id0: '0x12'
+  remote_id1: '0x34'
+  remote_id2: '0x56'
+
+  # Per-button mask constants T[cmd] (K = CRC8_0x31(N) ^ T[cmd]).
+  # These were derived from ONE specific remote. They are very likely
+  # different for yours - derive them from captures (tools/quoya_decode.py
+  # prints T for every press). Wrong T => motor silently ignores the frame.
+  t_open: '0x2D'
+  t_close: '0x9A'
+  t_stop: '0x18'
+
+  # Counter to start from on first boot: set it ABOVE the last N your
+  # physical remote sent (decoder prints N). Value is then kept in flash.
+  start_counter: '0x10'
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+api:
+  encryption:
+    key: !secret api_encryption_key
+ota:
+  - platform: esphome
+    password: !secret ota_password
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+spi:
+  clk_pin: ${spi_clk_pin}
+  mosi_pin: ${spi_mosi_pin}
+  miso_pin: ${spi_miso_pin}
+
+cc1101:
+  id: radio
+  cs_pin: ${cc1101_cs_pin}
+  frequency: 433.92MHz
+  modulation_type: ASK/OOK
+  output_power: 10
+
+remote_transmitter:
+  id: tx
+  pin: ${cc1101_gdo0_pin}
+  carrier_duty_percent: 100%   # plain OOK, no carrier
+  on_transmit:
+    then:
+      - cc1101.begin_tx
+  on_complete:
+    then:
+      - cc1101.begin_rx
+
+globals:
+  # Rolling counter N (8 bit). Incremented on every press, survives reboots.
+  - id: quoya_counter
+    type: uint8_t
+    restore_value: true
+    initial_value: '${start_counter}'
+  - id: quoya_stream
+    type: std::vector<int32_t>
+    restore_value: false
+
+script:
+  # Build + send one button press. cmd: 0x97 open, 0x37 close, 0x57 stop.
+  - id: quoya_send
+    mode: queued
+    parameters:
+      cmd: int
+    then:
+      - lambda: |-
+          const uint8_t c = (uint8_t) cmd;
+          const uint8_t N = id(quoya_counter)++;
+
+          // Mask byte K = CRC8(poly 0x31, init 0) over the single byte N, XOR T[cmd]
+          uint8_t crc = N;
+          for (int i = 0; i < 8; i++) crc = (crc & 0x80) ? (uint8_t) ((crc << 1) ^ 0x31) : (uint8_t) (crc << 1);
+          const uint8_t T = (c == 0x97) ? ${t_open} : (c == 0x37) ? ${t_close} : ${t_stop};
+          const uint8_t K = crc ^ T;
+
+          // Plain bytes, each XORed with K
+          const uint8_t t[6] = {0x00, 0x09, c, ${remote_id0}, ${remote_id1}, ${remote_id2}};
+          uint8_t f[8], x = 0;
+          for (int i = 0; i < 6; i++) { f[i] = t[i] ^ K; x ^= f[i]; }
+          f[6] = (N ^ 0x74) ^ x;   // counter/checksum byte
+          f[7] = K;                // mask sent in clear
+
+          ESP_LOGI("quoya", "TX cmd=%02X N=%u K=%02X frame=%02X%02X%02X%02X%02X%02X%02X%02X",
+                   c, N, K, f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+
+          // Manchester encode: '0' = high,low ; '1' = low,high ; half-bit H us.
+          const int H = 360;
+          std::vector<int32_t> raw;
+          auto push = [&](int32_t v) {   // merge consecutive same-level halves
+            if (!raw.empty() && ((raw.back() > 0) == (v > 0))) raw.back() += v;
+            else raw.push_back(v);
+          };
+          for (int r = 0; r < 3; r++) {                 // frame sent 3 times
+            const int wake = (r == 0) ? 33 : 9;         // wake-up pulses
+            for (int i = 0; i < wake; i++) { push(H); push(-H); }
+            raw.back() = -4950;                         // ~5 ms sync gap
+            push(H); push(-H);                          // start bit (0)
+            for (int i = 0; i < 64; i++) {              // 64 data bits, MSB first
+              const bool b = (f[i / 8] >> (7 - (i % 8))) & 1;
+              if (b) { push(-H); push(H); } else { push(H); push(-H); }
+            }
+            push(r < 2 ? -2950 : -8000);                // inter-frame gap / tail
+          }
+          id(quoya_stream) = raw;
+      - cc1101.set_frequency: 433.92MHz
+      - remote_transmitter.transmit_raw:
+          transmitter_id: tx
+          carrier_frequency: 0Hz
+          repeat: { times: 2, wait_time: 10ms }
+          code: !lambda 'return id(quoya_stream);'
+
+button:
+  - platform: template
+    name: "Open"
+    icon: mdi:blinds-open
+    on_press: [ { script.execute: { id: quoya_send, cmd: 0x97 } } ]
+  - platform: template
+    name: "Close"
+    icon: mdi:blinds
+    on_press: [ { script.execute: { id: quoya_send, cmd: 0x37 } } ]
+  - platform: template
+    name: "Stop"
+    icon: mdi:stop
+    on_press: [ { script.execute: { id: quoya_send, cmd: 0x57 } } ]
+
+number:
+  # Lets you re-sync the counter from HA (set above the remote's last N).
+  - platform: template
+    name: "Counter"
+    entity_category: config
+    min_value: 0
+    max_value: 255
+    step: 1
+    mode: box
+    lambda: 'return id(quoya_counter);'
+    set_action:
+      - lambda: 'id(quoya_counter) = (uint8_t) x;'
+
+cover:
+  - platform: template
+    name: "Shade"
+    device_class: shade
+    assumed_state: true
+    optimistic: true
+    has_position: false
+    open_action: [ { script.execute: { id: quoya_send, cmd: 0x97 } } ]
+    close_action: [ { script.execute: { id: quoya_send, cmd: 0x37 } } ]
+    stop_action: [ { script.execute: { id: quoya_send, cmd: 0x57 } } ]
